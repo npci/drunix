@@ -206,16 +206,13 @@ func (db *versionedDB) GetVersion(namespace string, key string) (*version.Height
 	return versionedValue.Version, nil
 }
 
+// DRUNIX : reads all the keys with one query per table (per batch of keys), not one query per key
 func (db *versionedDB) GetStateMultipleKeys(namespace string, keys []string) ([]*statedb.VersionedValue, error) {
-	values := make([]*statedb.VersionedValue, len(keys))
+	encodedDataKeys := make([]string, len(keys))
 	for index, key := range keys {
-		value, err := db.GetState(namespace, key)
-		if err != nil {
-			return nil, err
-		}
-		values[index] = value
+		encodedDataKeys[index] = string(encodeDataKey(namespace, key))
 	}
-	return values, nil
+	return db.sqlSchema.GetMultiple(encodedDataKeys)
 }
 
 func (db *versionedDB) GetStateRangeScanIterator(namespace string, startKey string, endKey string) (statedb.ResultsIterator, error) {
@@ -283,52 +280,36 @@ func (db *versionedDB) ApplyUpdates(batch *statedb.UpdateBatch, height *version.
 		}
 	}
 
-	errChan := make(chan error, 2)
-	wg := sync.WaitGroup{}
+	hasUpdates := len(updateData) > 0
+	hasDeletes := len(deleteData) > 0
 
-	if len(updateData) > 0 {
-		wg.Add(1)
-		go func() {
-			startTime := time.Now()
-			err := db.sqlSchema.Set(updateData)
-			if err != nil {
-				db.metrics.DBCallSql.With("method_name", "ApplyUpdates", "call_type", "Set", "status", "fail").Add(1)
-				db.metrics.DBCallTimeSQL.With("method_name", "ApplyUpdates", "call_type", "Set", "status", "fail").Observe(time.Since(startTime).Seconds())
-				logger.Errorf("Error in batch sql write. err:%+v", err)
-			}
-			db.metrics.DBCallSql.With("method_name", "ApplyUpdates", "call_type", "Set", "status", "success").Add(1)
-			db.metrics.DBCallTimeSQL.With("method_name", "ApplyUpdates", "call_type", "Set", "status", "success").Observe(time.Since(startTime).Seconds())
-			errChan <- err
-			wg.Done()
-		}()
-	}
+	if height != nil {
+		updateData[savePointKey] = &statedb.VersionedValue{Value: height.ToBytes(), Version: height}
 
-	if len(deleteData) > 0 {
-		wg.Add(1)
-		go func() {
-			startTime := time.Now()
-			err := db.sqlSchema.Delete(deleteData)
-			if err != nil {
-				db.metrics.DBCallSql.With("method_name", "ApplyUpdates", "call_type", "Delete", "status", "fail").Add(1)
-				db.metrics.DBCallTimeSQL.With("method_name", "ApplyUpdates", "call_type", "Delete", "status", "fail").Observe(time.Since(startTime).Seconds())
-				logger.Errorf("Error in batch sql delete. err:%+v", err)
-			}
-			db.metrics.DBCallSql.With("method_name", "ApplyUpdates", "call_type", "Delete", "status", "success").Add(1)
-			db.metrics.DBCallTimeSQL.With("method_name", "ApplyUpdates", "call_type", "Delete", "status", "success").Observe(time.Since(startTime).Seconds())
-			errChan <- err
-			wg.Done()
-		}()
+		if isLifecycleUpdate {
+			updateData[lastLifecycleBlockNumberKey] = &statedb.VersionedValue{Value: height.ToBytes(), Version: height}
+		}
 	}
 
 	/*
 		DRUNIX
-		Added a waitgroup to wait to complete the sql writes before closing the error channel
+		The updates, the deletes and the savepoint of the block are written in one SQL
+		transaction. If any of these writes fails, none of them is kept: the state rows
+		stay at the previous block, which is the block the savepoint names, and a query
+		never sees part of a block. (Schema updates and certificate writes above run
+		before this transaction, as before.)
 	*/
-	wg.Wait()
-	close(errChan)
-
-	for err := range errChan {
+	if len(updateData) > 0 || len(deleteData) > 0 {
+		startTime := time.Now()
+		err := db.sqlSchema.WriteBatch(updateData, deleteData)
+		if hasUpdates {
+			db.recordSQLCall("ApplyUpdates", "Set", startTime, err)
+		}
+		if hasDeletes {
+			db.recordSQLCall("ApplyUpdates", "Delete", startTime, err)
+		}
 		if err != nil {
+			logger.Errorf("Error in batch sql write. err:%+v", err)
 			return err
 		}
 	}
@@ -337,7 +318,8 @@ func (db *versionedDB) ApplyUpdates(batch *statedb.UpdateBatch, height *version.
 		/*
 			DRUNIX
 			To set the height in redis, to maintain the block height to purge orphan transactions
-			only committing peers need to set height
+			only committing peers need to set height.
+			It is set after the SQL transaction commits, so redis never holds a height that SQL has not committed.
 		*/
 		if !db.litePeerEnabled {
 			if err := db.redisSchema.SetHeight(height.BlockNum); err != nil {
@@ -345,21 +327,22 @@ func (db *versionedDB) ApplyUpdates(batch *statedb.UpdateBatch, height *version.
 				return err
 			}
 		}
-
-		data := map[string]*statedb.VersionedValue{
-			savePointKey: {Value: height.ToBytes(), Version: height},
-		}
-
-		if isLifecycleUpdate {
-			data[lastLifecycleBlockNumberKey] = &statedb.VersionedValue{Value: height.ToBytes(), Version: height}
-		}
-
-		if err := db.sqlSchema.Set(data); err != nil {
-			logger.Errorf("failed to set world state savepoint : %+v", err)
-			return err
-		}
 	}
 	return nil
+}
+
+// recordSQLCall counts one SQL call and its duration, as a success or as a failure.
+// The metrics are nil when the provider was created without a metrics provider.
+func (db *versionedDB) recordSQLCall(methodName, callType string, startTime time.Time, err error) {
+	if db.metrics == nil {
+		return
+	}
+	status := "success"
+	if err != nil {
+		status = "fail"
+	}
+	db.metrics.DBCallSql.With("method_name", methodName, "call_type", callType, "status", status).Add(1)
+	db.metrics.DBCallTimeSQL.With("method_name", methodName, "call_type", callType, "status", status).Observe(time.Since(startTime).Seconds())
 }
 func (db *versionedDB) GetLatestSavePoint() (*version.Height, error) {
 	startTime := time.Now()

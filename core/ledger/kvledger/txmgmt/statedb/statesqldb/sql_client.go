@@ -64,6 +64,10 @@ type SqlSchema interface {
 	ExecuteNext(namespace string, query string, cursor int, pageSize int) ([]byte, *statedb.VersionedValue, error)
 	Exec([]string) error
 	GetVersions(keys []*statedb.CompositeKey) (map[statedb.CompositeKey]*version.Height, error)
+	// DRUNIX : writes the upserts and deletes of one block in one transaction, so either all of them are committed or none is.
+	WriteBatch(upserts map[string]*statedb.VersionedValue, deletes []string) error
+	// DRUNIX : returns the value of each key in the order given, nil for an absent key, reading each table with one query per batch of keys.
+	GetMultiple(keys []string) ([]*statedb.VersionedValue, error)
 	NewFullDBScanner(skipNamespace func(namespace string) bool) (*fullDBScanner, error)
 	// DRUNIX : to clear the cache. Whenever GetDBHandle of version provider is called clear the cache.
 	ClearCache()
@@ -212,21 +216,7 @@ func (sql *sqlSchema) Set(data map[string]*statedb.VersionedValue) error {
 			dataToBeCached[key] = value
 		}
 
-		data := make(map[string]interface{})
-		data["db_value"] = value.Value
-		if !strings.HasSuffix(table, "_lifecycle") && !strings.Contains(table, "$$h") {
-			err := json.Unmarshal(value.Value, &data)
-			if err != nil {
-				// logger.Warningf("failed to unmarshal data, %v", err)
-			}
-			data["db_value"] = datatypes.JSON(value.Value)
-		}
-		data["key"] = []byte(key)
-		data["db_metadata"] = value.Metadata
-		data["block_number"] = value.Version.BlockNum
-		data["transaction_number"] = value.Version.TxNum
-
-		data, err = sql.filterKeys(table, data)
+		data, err := sql.buildRow(table, key, value)
 		if err != nil {
 			return err
 		}
@@ -353,6 +343,236 @@ func (sql *sqlSchema) Delete(keys []string) error {
 	}
 
 	return nil
+}
+
+// buildRow returns the columns of the row that holds value in table.
+func (sql *sqlSchema) buildRow(table string, key string, value *statedb.VersionedValue) (map[string]interface{}, error) {
+	data := make(map[string]interface{})
+	data["db_value"] = value.Value
+	if !strings.HasSuffix(table, "_lifecycle") && !strings.Contains(table, "$$h") {
+		// The fields of a JSON object fill the table's columns of the same name;
+		// any other value fills none. As before, the fields decoded before an
+		// error are kept. The value is decoded into a map of its own: decoding
+		// JSON null into data would set data to nil, and the next write would panic.
+		var fields map[string]interface{}
+		_ = json.Unmarshal(value.Value, &fields)
+		for name, field := range fields {
+			data[name] = field
+		}
+		data["db_value"] = datatypes.JSON(value.Value)
+	}
+	data["key"] = []byte(key)
+	data["db_metadata"] = value.Metadata
+	data["block_number"] = value.Version.BlockNum
+	data["transaction_number"] = value.Version.TxNum
+
+	return sql.filterKeys(table, data)
+}
+
+// writeBatchAttempts is how many times WriteBatch runs its transaction when the
+// database aborts it with an error that asks for a retry.
+const writeBatchAttempts = 3
+
+// isRetryableSQLError reports whether the database aborted the transaction with
+// an error that asks the client to run the whole transaction again: a
+// serialization failure (40001), which YugabyteDB also returns for read restarts
+// and catalog version mismatches, or a detected deadlock (40P01).
+func isRetryableSQLError(err error) bool {
+	var sqlStateErr interface{ SQLState() string }
+	if !errors.As(err, &sqlStateErr) {
+		return false
+	}
+	switch sqlStateErr.SQLState() {
+	case "40001", "40P01":
+		return true
+	}
+	return false
+}
+
+/*
+DRUNIX:
+WriteBatch writes the upserts and the deletes of one block in a single transaction:
+either every row is committed or, on any error, none is, so a query sees all of
+the block's rows or none of them. When the database aborts the transaction with
+an error that asks for a retry, the whole transaction runs again, up to
+writeBatchAttempts times.
+*/
+func (sql *sqlSchema) WriteBatch(upserts map[string]*statedb.VersionedValue, deletes []string) error {
+
+	if len(upserts) == 0 && len(deletes) == 0 {
+		return nil
+	}
+
+	// Looking up a table can create it and read its columns. That DDL and
+	// those catalog reads run here, before the transaction of the block opens.
+	rowsByTable := make(map[string][]map[string]interface{})
+	dataToBeCached := make(map[string]*statedb.VersionedValue)
+	for _, key := range slices.Sorted(maps.Keys(upserts)) {
+		value := upserts[key]
+		table, cacheEnabled, err := sql.GetTable(key)
+		if err != nil {
+			return err
+		}
+		if cacheEnabled {
+			dataToBeCached[key] = value
+		}
+		row, err := sql.buildRow(table, key, value)
+		if err != nil {
+			return err
+		}
+		rowsByTable[table] = append(rowsByTable[table], row)
+	}
+
+	keysByTable := make(map[string][][]byte)
+	for _, key := range slices.Sorted(slices.Values(deletes)) {
+		table, _, err := sql.GetTable(key)
+		if err != nil {
+			return err
+		}
+		keysByTable[table] = append(keysByTable[table], []byte(key))
+	}
+
+	// Tables and rows go out in sorted order, so the same block always takes
+	// its row locks in the same order. Deletes go first, so where a key is
+	// both deleted and written, the write is what remains.
+	writeBlock := func(tx *gorm.DB) error {
+		for _, table := range slices.Sorted(maps.Keys(keysByTable)) {
+			for _, keys := range inBatches(keysByTable[table], sql.Batchsize) {
+				if err := tx.Table(table).Where("key IN ?", keys).Delete(nil).Error; err != nil {
+					return fmt.Errorf("failed to delete from %s: %w", table, err)
+				}
+			}
+		}
+
+		for _, table := range slices.Sorted(maps.Keys(rowsByTable)) {
+			rows := rowsByTable[table]
+			// On conflict, update every column that any of the block's rows for
+			// this table carries, not only the columns of its first row.
+			columnSet := make(map[string]struct{})
+			for _, row := range rows {
+				for column := range row {
+					columnSet[column] = struct{}{}
+				}
+			}
+			columns := slices.Sorted(maps.Keys(columnSet))
+			onConflict := clause.OnConflict{UpdateAll: true, DoUpdates: clause.AssignmentColumns(columns), Columns: []clause.Column{{Name: "key"}}}
+			for _, batch := range inBatches(rows, sql.Batchsize) {
+				if err := tx.Clauses(onConflict).Table(table).Create(&batch).Error; err != nil {
+					return fmt.Errorf("failed to write to %s: %w", table, err)
+				}
+			}
+		}
+
+		return nil
+	}
+
+	var err error
+	for attempt := 1; ; attempt++ {
+		err = sql.Client.Transaction(writeBlock)
+		if err == nil || attempt == writeBatchAttempts || !isRetryableSQLError(err) {
+			break
+		}
+		logger.Warningf("Retrying the block write after attempt %d of %d failed: %v", attempt, writeBatchAttempts, err)
+		time.Sleep(time.Duration(attempt) * 10 * time.Millisecond)
+	}
+	if err != nil {
+		return err
+	}
+
+	// The cache changes only once the database has committed.
+	for _, key := range deletes {
+		sql.cache.Delete(key)
+	}
+	for key, value := range dataToBeCached {
+		sql.cache.Store(key, value)
+	}
+
+	return nil
+}
+
+/*
+DRUNIX:
+GetMultiple reads many keys with one query per table, or one per batch of keys
+when there are more than the batch size. It returns the value of each key in
+the order of keys, and nil for a key that is absent.
+*/
+func (sql *sqlSchema) GetMultiple(keys []string) ([]*statedb.VersionedValue, error) {
+
+	found := make(map[string]*statedb.VersionedValue, len(keys))
+	cacheable := make(map[string]bool)
+	keysByTable := make(map[string][][]byte)
+	for _, key := range keys {
+		if _, ok := found[key]; ok {
+			continue
+		}
+		table, cacheEnabled, err := sql.GetTable(key)
+		if err != nil {
+			return nil, err
+		}
+		if cacheEnabled {
+			if versionedValue, ok := sql.cache.Load(key); ok {
+				found[key] = versionedValue.(*statedb.VersionedValue)
+				continue
+			}
+			cacheable[key] = true
+		}
+		// A nil entry marks the key as requested, so a repeated key is read once.
+		found[key] = nil
+		keysByTable[table] = append(keysByTable[table], []byte(key))
+	}
+
+	for _, table := range slices.Sorted(maps.Keys(keysByTable)) {
+		for _, batch := range inBatches(keysByTable[table], sql.Batchsize) {
+			var rows []DBValue
+			err := sql.Client.Table(table).Select("key", "block_number", "transaction_number", "db_metadata", "db_value").Where("key IN ?", batch).Scan(&rows).Error
+			if err != nil {
+				return nil, err
+			}
+			for _, data := range rows {
+				key := string(data.Key)
+				versionedValue := &statedb.VersionedValue{
+					Version: &version.Height{
+						BlockNum: data.BlockNumber,
+						TxNum:    data.TransactionNumber,
+					},
+					Value:    data.DBValue,
+					Metadata: data.DBMetadata,
+				}
+				found[key] = versionedValue
+				if cacheable[key] {
+					sql.cache.Store(key, versionedValue)
+				}
+			}
+		}
+	}
+
+	values := make([]*statedb.VersionedValue, len(keys))
+	for i, key := range keys {
+		values[i] = found[key]
+	}
+	return values, nil
+}
+
+// fallbackBatchSize is the batch size used when the configured one is below
+// one. It is the peer's default batch size.
+const fallbackBatchSize = 100
+
+// inBatches splits items into consecutive slices of at most size items.
+func inBatches[T any](items []T, size int) [][]T {
+	if len(items) == 0 {
+		return nil
+	}
+	if size < 1 {
+		size = fallbackBatchSize
+	}
+	if len(items) <= size {
+		return [][]T{items}
+	}
+	batches := make([][]T, 0, (len(items)+size-1)/size)
+	for start := 0; start < len(items); start += size {
+		batches = append(batches, items[start:min(start+size, len(items))])
+	}
+	return batches
 }
 
 func newSqlClient(config *ledger.SqlDbConfig) (SqlClient, error) {
