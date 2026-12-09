@@ -59,6 +59,9 @@ type tableCache struct {
 	client  *gorm.DB
 	mutex   sync.RWMutex
 	data    map[string]struct{}
+	// createMutex lets one caller at a time check for and create a table, so
+	// concurrent reads and writes of a new namespace create its table once.
+	createMutex sync.Mutex
 }
 
 func newTableCache(channel string, client *gorm.DB) (TableCache, error) {
@@ -88,6 +91,12 @@ func (c *tableCache) CreateIfNotExists(key string) error {
 		return nil
 	}
 
+	c.createMutex.Lock()
+	defer c.createMutex.Unlock()
+	if c.exists(key) {
+		return nil
+	}
+
 	var table iTable
 	if strings.Contains(key, "$$h") {
 		table = &HashTable{channel: c.channel, name: key}
@@ -102,6 +111,7 @@ func (c *tableCache) CreateIfNotExists(key string) error {
 	}
 
 	if len(tables) != 0 {
+		c.store(key)
 		return nil
 	}
 
