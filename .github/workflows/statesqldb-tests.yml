@@ -1,0 +1,89 @@
+name: statesqldb tests
+
+# Runs the SQL state database tests against PostgreSQL. The database tests in
+# statesqldb_sql_test.go skip unless DRUNIX_TEST_SQLDB_DSN is set; this job sets
+# it and fails if any test still skips, so it cannot pass without running them.
+
+on:
+  pull_request:
+    paths:
+      - "core/ledger/kvledger/txmgmt/statedb/statesqldb/**"
+      - "go.mod"
+      - "go.sum"
+      - ".github/workflows/statesqldb-tests.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "core/ledger/kvledger/txmgmt/statedb/statesqldb/**"
+      - "go.mod"
+      - "go.sum"
+      - ".github/workflows/statesqldb-tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: drunix_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    env:
+      DRUNIX_TEST_SQLDB_DSN: "host=127.0.0.1 port=5432 user=postgres password=postgres dbname=drunix_test sslmode=disable"
+      PKG: ./core/ledger/kvledger/txmgmt/statedb/statesqldb/
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Test with prepared statements and the race detector
+        shell: bash
+        run: |
+          go test -race -count=1 -v "$PKG" | tee test.log
+          if grep -aE -- "^[[:space:]]*--- SKIP" test.log; then
+            echo "Database tests were skipped; they must run in this job." >&2
+            exit 1
+          fi
+          if ! grep -aqE -- "^[[:space:]]*--- PASS" test.log; then
+            echo "No test ran in $PKG; the package has no test files." >&2
+            exit 1
+          fi
+
+      - name: Test without prepared statements and with the race detector
+        shell: bash
+        env:
+          DRUNIX_TEST_SQLDB_PREPARE_STMT: "false"
+        run: |
+          go test -race -count=1 -v "$PKG" | tee test.log
+          if grep -aE -- "^[[:space:]]*--- SKIP" test.log; then
+            echo "Database tests were skipped; they must run in this job." >&2
+            exit 1
+          fi
+          if ! grep -aqE -- "^[[:space:]]*--- PASS" test.log; then
+            echo "No test ran in $PKG; the package has no test files." >&2
+            exit 1
+          fi
