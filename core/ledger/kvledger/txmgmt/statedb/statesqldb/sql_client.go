@@ -159,18 +159,18 @@ func (sql *sqlSchema) Get(key string) (*statedb.VersionedValue, error) {
 		}
 		logger.Infof("Key %s not found in cache", key)
 	}
-	// data, err = sql.SqlBatcher.Get(key)
-	err = sql.Client.Table(table).Select("key", "block_number", "transaction_number", "db_metadata", "db_value").Where("key = ?", []byte(key)).Limit(1).Scan(&data).Error
 
-	if err == gorm.ErrRecordNotFound {
+	// Use SqlBatcher for batched reads; fallback to direct query if batcher fails
+	data, err = sql.SqlBatcher.Get(key)
+	if err != nil {
+		err = sql.Client.Table(table).Select("key", "block_number", "transaction_number", "db_metadata", "db_value").Where("key = ?", []byte(key)).Limit(1).Scan(&data).Error
+	}
+
+	if err == gorm.ErrRecordNotFound || data.Key == nil {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
-	}
-
-	if data.Key == nil {
-		return nil, nil
 	}
 
 	versionedValue := &statedb.VersionedValue{
