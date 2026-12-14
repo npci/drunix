@@ -21,9 +21,30 @@ func encodeDataKey(ns, key string) []byte {
 	return append(k, []byte(key)...)
 }
 
+// namespaceBounds returns the encoded keys that bound startKey <= key < endKey
+// within namespace. An empty endKey means the end of the namespace: every
+// encoded key of the namespace starts with 'd' + namespace + 0x00, so
+// 'd' + namespace + 0x01 is greater than all of them.
+func namespaceBounds(namespace, startKey, endKey string) (lower, upper []byte) {
+	lower = encodeDataKey(namespace, startKey)
+	if endKey != "" {
+		return lower, encodeDataKey(namespace, endKey)
+	}
+	upper = encodeDataKey(namespace, "")
+	upper[len(upper)-1] = nsKeySep[0] + 1
+	return lower, upper
+}
+
+// decodeDataKey splits an encoded key into its namespace and key. It never
+// panics: input without a separator decodes to its namespace part and an empty
+// key, and empty input to two empty strings.
 func decodeDataKey(encodedDataKey []byte) (string, string) {
 	split := bytes.SplitN(encodedDataKey, nsKeySep, 2)
-	return string(split[0][1:]), string(split[1])
+	namespace := bytes.TrimPrefix(split[0], dataKeyPrefix)
+	if len(split) < 2 {
+		return string(namespace), ""
+	}
+	return string(namespace), string(split[1])
 }
 
 func TimeIt(name string) func() {
