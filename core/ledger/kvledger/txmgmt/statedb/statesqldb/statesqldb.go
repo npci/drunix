@@ -219,25 +219,42 @@ func (db *versionedDB) GetStateMultipleKeys(namespace string, keys []string) ([]
 }
 
 func (db *versionedDB) GetStateRangeScanIterator(namespace string, startKey string, endKey string) (statedb.ResultsIterator, error) {
-	return db.GetStateRangeScanIteratorWithPagination(namespace, startKey, endKey, 10)
+	return db.GetStateRangeScanIteratorWithPagination(namespace, startKey, endKey, 0)
 }
+
+// GetStateRangeScanIteratorWithPagination returns the keys of namespace with
+// startKey <= key < endKey in byte order. An empty endKey means the end of the
+// namespace. A pageSize of 0 or less means no limit; otherwise at most pageSize
+// keys are returned and GetBookmarkAndClose gives the key to start the next
+// page from.
 func (db *versionedDB) GetStateRangeScanIteratorWithPagination(namespace string, startKey string, endKey string, pageSize int32) (statedb.QueryResultsIterator, error) {
 
 	if bytes.Equal([]byte(startKey), []byte{'\x01'}) {
 		startKey = ""
 	}
 
-	encodedDataKey := string(encodeDataKey(namespace, startKey))
-
-	return db.newSqlScanner(encodedDataKey, 0, int(pageSize), namespace, startKey), nil
+	lower, upper := namespaceBounds(namespace, startKey, endKey)
+	fetch := func(from []byte, afterFrom bool, limit int) ([]DBValue, error) {
+		return db.sqlSchema.ScanRange(namespace, from, upper, afterFrom, limit)
+	}
+	return newKeysetIterator(namespace, lower, int(pageSize), fetch), nil
 }
 
+// ExecuteQuery returns every key of namespace whose value matches the selector
+// of query.
 func (db *versionedDB) ExecuteQuery(namespace, query string) (statedb.ResultsIterator, error) {
-	return db.newSqlExecuter(namespace, query, "", 10), nil
+	return db.ExecuteQueryWithPagination(namespace, query, "", 0)
 }
 
+// ExecuteQueryWithPagination returns the keys of namespace whose value matches
+// the selector of query, in key order, starting at the key given by bookmark.
+// A pageSize of 0 or less means no limit.
 func (db *versionedDB) ExecuteQueryWithPagination(namespace, query, bookmark string, pageSize int32) (statedb.QueryResultsIterator, error) {
-	return db.newSqlExecuter(namespace, query, "", int(pageSize)), nil
+	lower, upper := namespaceBounds(namespace, bookmark, "")
+	fetch := func(from []byte, afterFrom bool, limit int) ([]DBValue, error) {
+		return db.sqlSchema.ScanQuery(namespace, query, from, upper, afterFrom, limit)
+	}
+	return newKeysetIterator(namespace, lower, int(pageSize), fetch), nil
 }
 
 func (db *versionedDB) ApplyUpdates(batch *statedb.UpdateBatch, height *version.Height) error {
@@ -435,133 +452,108 @@ func (db *versionedDB) IsCertKey(key string) bool {
 	return strings.Contains(key, "signcert_")
 }
 
-type SqlScanner struct {
-	CompositeKey string
-	Cursor       int
-	PageSize     int
-	Namespace    string
-	Key          string
-	db           *versionedDB
+// iteratorFetchSize is how many rows an iterator reads from the database at a
+// time.
+const iteratorFetchSize = 100
+
+// keysetFetch reads up to limit rows in key order, starting at from (after
+// from when afterFrom is set).
+type keysetFetch func(from []byte, afterFrom bool, limit int) ([]DBValue, error)
+
+// keysetIterator serves range scans and rich queries. It pages through the
+// table by key (WHERE key > last key read ORDER BY key) instead of by OFFSET,
+// so each batch is one index range read and rows cannot be skipped or repeated
+// between batches.
+type keysetIterator struct {
+	namespace string
+	pageSize  int // 0 or less: no limit
+	returned  int
+	fetch     keysetFetch
+	from      []byte
+	afterFrom bool
+	buffered  []DBValue
+	exhausted bool
 }
 
-func (db *versionedDB) newSqlScanner(compositeKey string, cursor int, pageSize int, namespace string, key string) *SqlScanner {
-
-	return &SqlScanner{
-		CompositeKey: compositeKey,
-		Cursor:       cursor,
-		PageSize:     pageSize,
-		Namespace:    namespace,
-		Key:          key,
-		db:           db,
+func newKeysetIterator(namespace string, from []byte, pageSize int, fetch keysetFetch) *keysetIterator {
+	return &keysetIterator{
+		namespace: namespace,
+		pageSize:  pageSize,
+		fetch:     fetch,
+		from:      from,
 	}
 }
 
-func (s *SqlScanner) Next() (*statedb.VersionedKV, error) {
+// peek returns the next row without consuming it, or nil at the end.
+func (it *keysetIterator) peek() (*DBValue, error) {
+	if len(it.buffered) == 0 {
+		if it.exhausted {
+			return nil, nil
+		}
+		rows, err := it.fetch(it.from, it.afterFrom, iteratorFetchSize)
+		if err != nil {
+			return nil, err
+		}
+		if len(rows) < iteratorFetchSize {
+			it.exhausted = true
+		}
+		if len(rows) == 0 {
+			return nil, nil
+		}
+		it.buffered = rows
+		it.from = rows[len(rows)-1].Key
+		it.afterFrom = true
+	}
+	return &it.buffered[0], nil
+}
 
-	if s.Cursor >= s.PageSize {
+func (it *keysetIterator) Next() (*statedb.VersionedKV, error) {
+	if it.pageSize > 0 && it.returned >= it.pageSize {
 		return nil, nil
 	}
 
-	encodedkey, versionedValue, err := s.db.sqlSchema.Next(s.CompositeKey, s.Cursor, s.PageSize)
-
-	if err != nil {
+	row, err := it.peek()
+	if err != nil || row == nil {
 		return nil, err
 	}
+	it.buffered = it.buffered[1:]
+	it.returned++
 
-	if versionedValue == nil {
-		return nil, nil
-	}
-
-	_, key := decodeDataKey(encodedkey)
-
-	s.Cursor += 1
-
+	_, key := decodeDataKey(row.Key)
 	return &statedb.VersionedKV{
 		CompositeKey: &statedb.CompositeKey{
-			Namespace: s.Namespace,
+			Namespace: it.namespace,
 			Key:       key,
 		},
-		VersionedValue: versionedValue,
-	}, nil
-
-}
-
-func (s *SqlScanner) Close() {
-}
-
-func (s *SqlScanner) GetBookmarkAndClose() string {
-
-	key, err := s.db.sqlSchema.NextKey(s.Key, s.Cursor, s.PageSize)
-	if err != nil {
-		logger.Errorf("GetBookmarkAndClose: error querying next key. key:%s, cursor:%d, error:%+v", s.Key, s.Cursor, err)
-		return ""
-	}
-
-	return key
-}
-
-type SqlExecuter struct {
-	Namespace string
-	Query     string
-	Bookmark  string
-	PageSize  int
-	Cursor    int
-	db        *versionedDB
-}
-
-func (db *versionedDB) newSqlExecuter(namespace string, query string, bookmark string, pageSize int) *SqlExecuter {
-
-	return &SqlExecuter{
-		Namespace: namespace,
-		Query:     query,
-		Bookmark:  bookmark,
-		PageSize:  pageSize,
-		Cursor:    0,
-		db:        db,
-	}
-}
-
-func (s *SqlExecuter) Next() (*statedb.VersionedKV, error) {
-
-	if s.Cursor >= s.PageSize {
-		return nil, nil
-	}
-
-	keyBytes, versionedValue, err := s.db.sqlSchema.ExecuteNext(s.Namespace, s.Query, s.Cursor, s.PageSize)
-	if err != nil {
-		return nil, err
-	}
-
-	if versionedValue == nil {
-		return nil, nil
-	}
-
-	_, key := decodeDataKey(keyBytes)
-
-	s.Cursor += 1
-
-	return &statedb.VersionedKV{
-		CompositeKey: &statedb.CompositeKey{
-			Namespace: s.Namespace,
-			Key:       key,
+		VersionedValue: &statedb.VersionedValue{
+			Version: &version.Height{
+				BlockNum: row.BlockNumber,
+				TxNum:    row.TransactionNumber,
+			},
+			Value:    row.DBValue,
+			Metadata: row.DBMetadata,
 		},
-		VersionedValue: versionedValue,
 	}, nil
 }
 
-func (s *SqlExecuter) Close() {
+func (it *keysetIterator) Close() {
+	it.buffered = nil
 }
 
-func (s *SqlExecuter) GetBookmarkAndClose() string {
+// GetBookmarkAndClose returns the key of the first row not yet returned, which
+// is where the next page starts, or "" when there are no more rows.
+func (it *keysetIterator) GetBookmarkAndClose() string {
+	defer it.Close()
 
-	keyBytes, _, err := s.db.sqlSchema.ExecuteNext(s.Namespace, s.Query, s.Cursor, s.PageSize)
+	row, err := it.peek()
 	if err != nil {
-		logger.Errorf("err GetBookmarkAndClose : %v\n", err)
+		logger.Errorf("GetBookmarkAndClose: error reading the next key of namespace %s: %+v", it.namespace, err)
 		return ""
 	}
-
-	_, key := decodeDataKey(keyBytes)
-
+	if row == nil {
+		return ""
+	}
+	_, key := decodeDataKey(row.Key)
 	return key
 }
 

@@ -59,9 +59,8 @@ type SqlSchema interface {
 	Set(batch map[string]*statedb.VersionedValue) error
 	Delete(key []string) error
 	Close() error
-	Next(key string, cursor int, pagesize int) ([]byte, *statedb.VersionedValue, error)
-	NextKey(key string, cursor int, pagesize int) (string, error)
-	ExecuteNext(namespace string, query string, cursor int, pageSize int) ([]byte, *statedb.VersionedValue, error)
+	ScanRange(namespace string, lower, upper []byte, afterLower bool, limit int) ([]DBValue, error)
+	ScanQuery(namespace string, query string, lower, upper []byte, afterLower bool, limit int) ([]DBValue, error)
 	Exec([]string) error
 	GetVersions(keys []*statedb.CompositeKey) (map[statedb.CompositeKey]*version.Height, error)
 	NewFullDBScanner(skipNamespace func(namespace string) bool) (*fullDBScanner, error)
@@ -414,50 +413,41 @@ func (sql *sqlSchema) Close() error {
 	return nil
 }
 
-func (sql *sqlSchema) Next(key string, cursor int, pagesize int) ([]byte, *statedb.VersionedValue, error) {
-
-	table, _, err := sql.GetTable(key)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	var data DBValue
-	err = sql.Client.Table(table).Select("key", "block_number", "transaction_number", "db_metadata", "db_value").Limit(1).Offset(cursor).Where("encode(key, 'escape') ILIKE ?", fmt.Sprintf("%%%v%%", strings.ReplaceAll(key, "\000", "\\\\000"))).Find(&data).Error
-	if err != nil {
-		return nil, nil, err
-	}
-
-	if data.Key == nil {
-		return nil, nil, nil
-	}
-
-	versionedValue := &statedb.VersionedValue{
-		Version: &version.Height{
-			BlockNum: data.BlockNumber,
-			TxNum:    data.TransactionNumber,
-		},
-		Value:    data.DBValue,
-		Metadata: data.DBMetadata,
-	}
-
-	return data.Key, versionedValue, nil
+// ScanRange returns, in key order, up to limit rows of the table that holds
+// the given namespace with lower <= key < upper, or lower < key < upper when
+// afterLower is set. Keys are compared as bytes, which is the order Fabric
+// range queries use.
+func (sql *sqlSchema) ScanRange(namespace string, lower, upper []byte, afterLower bool, limit int) ([]DBValue, error) {
+	return sql.scanRows(namespace, lower, upper, afterLower, limit, "", nil)
 }
 
-func (sql *sqlSchema) NextKey(key string, cursor int, pagesize int) (string, error) {
+// scanRows reads one batch of rows for ScanRange and ScanQuery.
+func (sql *sqlSchema) scanRows(namespace string, lower, upper []byte, afterLower bool, limit int, predicate string, values []interface{}) ([]DBValue, error) {
 
-	table, _, err := sql.GetTable(key)
+	// GetTable expects an encoded key: a bare namespace that starts with 'd'
+	// would otherwise lose its first letter to the data key prefix.
+	table, _, err := sql.GetTable(string(encodeDataKey(namespace, "")))
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 
-	var data map[string]interface{}
-
-	err = sql.Client.Table(table).Limit(pagesize).Offset(cursor).Where("encode(key, 'escape') ILIKE ?", fmt.Sprintf("%%%v%%", strings.ReplaceAll(key, "\000", "\\\\000"))).Find(&data).Error
-	if err != nil {
-		return "", err
+	lowerOp := "key >= ?"
+	if afterLower {
+		lowerOp = "key > ?"
 	}
 
-	return string(data["key"].([]byte)), nil
+	query := sql.Client.Table(table).Select("key", "block_number", "transaction_number", "db_metadata", "db_value").Where(lowerOp, lower).Where("key < ?", upper)
+	if predicate != "" {
+		// Parenthesised so an OR in the selector cannot escape the key bounds.
+		query = query.Where("("+predicate+")", values...)
+	}
+
+	var rows []DBValue
+	err = query.Order("key").Limit(limit).Find(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	return rows, nil
 }
 
 func (sql *sqlSchema) GetTable(key string) (string, bool, error) {
@@ -521,10 +511,19 @@ func (sql *sqlSchema) filterKeys(table string, data map[string]interface{}) (map
 	DRUNIX:-
 	Added implementation to convert rich queries in couchdb format to sql format
 */
-// GetQueryResult
-func (sql *sqlSchema) ExecuteNext(namespace string, query string, cursor int, pageSize int) ([]byte, *statedb.VersionedValue, error) {
+// ScanQuery is ScanRange restricted to the rows that match a rich query
+// selector.
+func (sql *sqlSchema) ScanQuery(namespace string, query string, lower, upper []byte, afterLower bool, limit int) ([]DBValue, error) {
+	predicate, values, err := richQueryPredicate(query)
+	if err != nil {
+		return nil, err
+	}
+	return sql.scanRows(namespace, lower, upper, afterLower, limit, predicate, values)
+}
 
-	// defer TimeIt("SQL EXECUTENEXT")()
+// richQueryPredicate converts the selector of a CouchDB-style rich query into
+// a SQL predicate and its values.
+func richQueryPredicate(query string) (string, []interface{}, error) {
 
 	type richQueryStruct struct {
 		Selector map[string]interface{} `json:"selector"`
@@ -532,7 +531,7 @@ func (sql *sqlSchema) ExecuteNext(namespace string, query string, cursor int, pa
 	richQuery := richQueryStruct{}
 	err := json.Unmarshal([]byte(query), &richQuery)
 	if err != nil {
-		return nil, nil, err
+		return "", nil, err
 	}
 
 	andQueryKeys := []string{}
@@ -542,12 +541,12 @@ func (sql *sqlSchema) ExecuteNext(namespace string, query string, cursor int, pa
 		if key == "$and" {
 			andQueries, ok := value.([]interface{})
 			if !ok {
-				return nil, nil, errors.New("invalid '$and' query ([]interface{})")
+				return "", nil, errors.New("invalid '$and' query ([]interface{})")
 			}
 			for _, andQuery := range andQueries {
 				mapQuery, ok := andQuery.(map[string]interface{})
 				if !ok {
-					return nil, nil, errors.New("invalid '$and' query map[string]interface{}")
+					return "", nil, errors.New("invalid '$and' query map[string]interface{}")
 				}
 				for key, value := range mapQuery {
 					andQueryKeys = append(andQueryKeys, fmt.Sprintf("db_value->>'%s' = ?", key))
@@ -559,12 +558,12 @@ func (sql *sqlSchema) ExecuteNext(namespace string, query string, cursor int, pa
 		if key == "$or" {
 			orQueries, ok := value.([]interface{})
 			if !ok {
-				return nil, nil, errors.New("invalid '$or' query ([]interface{})")
+				return "", nil, errors.New("invalid '$or' query ([]interface{})")
 			}
 			for _, orQuery := range orQueries {
 				mapQuery, ok := orQuery.(map[string]interface{})
 				if !ok {
-					return nil, nil, errors.New("invalid '$or' query map[string]interface{}")
+					return "", nil, errors.New("invalid '$or' query map[string]interface{}")
 				}
 				for key, value := range mapQuery {
 					orQueryKeys = append(orQueryKeys, fmt.Sprintf("db_value->>'%s' = ?", key))
@@ -580,32 +579,7 @@ func (sql *sqlSchema) ExecuteNext(namespace string, query string, cursor int, pa
 	joinedQuery := strings.Join(andQueryKeys, " AND ")
 	joinedQuery = strings.Join(append([]string{joinedQuery}, orQueryKeys...), " OR ")
 
-	table, _, err := sql.GetTable(namespace)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	var data DBValue
-	err = sql.Client.Table(table).Select("key", "block_number", "transaction_number", "db_metadata", "db_value").Where(joinedQuery, queryValues...).Limit(1).Offset(cursor).Find(&data).Error
-
-	if err != nil {
-		return nil, nil, err
-	}
-
-	if data.Key == nil {
-		return nil, nil, nil
-	}
-
-	versionedValue := &statedb.VersionedValue{
-		Version: &version.Height{
-			BlockNum: data.BlockNumber,
-			TxNum:    data.TransactionNumber,
-		},
-		Value:    data.DBValue,
-		Metadata: data.DBMetadata,
-	}
-
-	return data.Key, versionedValue, nil
+	return joinedQuery, queryValues, nil
 }
 
 /*
@@ -716,11 +690,17 @@ func (sql *sqlSchema) GetVersions(keys []*statedb.CompositeKey) (map[statedb.Com
 		for _, keys := range batch {
 			wg.Add(1)
 			go func(table string, keys [][]byte) {
+				// One response per worker: responseCh holds workerCount
+				// responses, so a second send would block, wg.Done would never
+				// run and wg.Wait would hang the commit path.
+				defer wg.Done()
+
 				var data []DBVersion
 				err := sql.Client.Table(table).Select("key", "block_number", "transaction_number").Where("key IN ?", keys).Find(&data).Error
 				if err != nil {
 					logger.Errorf("SQL GET VERSION err: %v\n", err)
 					responseCh <- Response{err: err}
+					return
 				}
 
 				response := Response{data: make(map[statedb.CompositeKey]*version.Height)}
@@ -733,7 +713,6 @@ func (sql *sqlSchema) GetVersions(keys []*statedb.CompositeKey) (map[statedb.Com
 					}
 				}
 				responseCh <- response
-				wg.Done()
 			}(table, keys)
 		}
 	}
